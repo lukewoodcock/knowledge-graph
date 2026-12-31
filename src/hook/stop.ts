@@ -6,9 +6,19 @@
 // hard deadline whatever is still pending.
 import { promises as fs } from 'fs';
 import * as path from 'path';
+import { capturedByCommits } from './commits';
 import { FileEdit, extractLastTurn } from './transcript';
-import { StopHookInput, buildPayloads, changedFiles, loadHookConfig, skipReason } from './payload';
-import { filesChangedSince, gitDiff, postPayload, projectName, projectRoot, readStdin, readText } from './io';
+import { StopHookInput, buildPayloads, changedFiles, isInside, loadHookConfig, skipReason } from './payload';
+import {
+  filesChangedSince,
+  gitDiff,
+  otherRepoFiles,
+  postPayload,
+  projectName,
+  projectRoot,
+  readStdin,
+  readText,
+} from './io';
 
 const HARD_DEADLINE_MS = 5000;
 
@@ -26,13 +36,35 @@ async function main(): Promise<void> {
   const turn = extractLastTurn(await fs.readFile(input.transcript_path!, 'utf8'));
   if (!turn) return log('skip: no user prompt in transcript');
 
+  /**
+   * Leaves out files committed this turn and unchanged since, where the
+   * post-commit hook is wired: it sent them with the commit's diff, and with
+   * nothing uncommitted left to diff, sending them again would replace those
+   * notes with ones made from edit fragments.
+   */
+  const withoutCommitted = async (edits: FileEdit[], roots: string[]): Promise<FileEdit[]> => {
+    if (!turn.startedAt || edits.length === 0) return edits;
+    const captured = new Set<string>();
+    for (const root of new Set(roots)) {
+      const realRoot = await fs.realpath(root).catch(() => root);
+      for (const rel of await capturedByCommits(root, new Date(turn.startedAt), cfg.maxFiles)) {
+        if (!(await gitDiff(root, path.join(root, rel)))) captured.add(path.join(realRoot, rel));
+      }
+    }
+    if (captured.size === 0) return edits;
+    const reals = await Promise.all(edits.map(e => fs.realpath(e.filePath).catch(() => path.resolve(e.filePath))));
+    return edits.filter((_, i) => !captured.has(reals[i]));
+  };
+
   // The project root: Claude Code's project directory (where the session
   // started, even if the shell has since cd'd elsewhere), else the cwd, up to
   // the top of its git repository. Without either nothing can be captured.
   const sessionDir = process.env.CLAUDE_PROJECT_DIR || input.cwd;
   if (!sessionDir) return log('skip: no project directory');
   const projectDir = await projectRoot(sessionDir);
-  const scope = { projectDir, scratchpadDir: input.scratchpad_dir };
+  // Files Claude edited outside the project count when they're in another git repository.
+  const otherRepos = await otherRepoFiles(turn.edits.map(e => e.filePath).filter(f => !isInside(f, projectDir)));
+  const scope = { projectDir, scratchpadDir: input.scratchpad_dir, otherRepos };
 
   // A shell command (a Python script, sed, a code generator) changes files
   // without an edit tool call. When the turn ran one, git's changed files
@@ -49,13 +81,21 @@ async function main(): Promise<void> {
     const content = await readText(filePath);
     if (content) shellEdits.push({ tool: 'shell', filePath, content });
   }
-  const files = changedFiles({ ...turn, edits: [...turn.edits, ...shellEdits] }, cfg, scope);
+  const edits = await withoutCommitted([...turn.edits, ...shellEdits], [projectDir, ...[...otherRepos.values()].map(o => o.root)]);
+  const files = changedFiles({ ...turn, edits }, cfg, scope);
   if (files.length === 0) return log('skip: no project files edited this turn');
 
   // The project's name and the diffs come from git; ask for them all at once.
+  // A file in another repository is diffed there.
   const diffs = new Map<string, string>();
   const projectNameLookup = projectName(projectDir);
-  await Promise.all(files.map(async f => diffs.set(f.filePath, await gitDiff(projectDir, f.filePath))));
+  await Promise.all(
+    files.map(async f => {
+      const other = otherRepos.get(f.filePath);
+      const diff = other ? gitDiff(other.root, path.join(other.root, other.relPath)) : gitDiff(projectDir, f.filePath);
+      diffs.set(f.filePath, await diff);
+    }),
+  );
   const project = await projectNameLookup;
 
   const payloads = buildPayloads({ ...turn, edits: files }, { ...scope, diffs, cfg, sessionId: input.session_id, project });

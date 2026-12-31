@@ -7,6 +7,7 @@ import { promises as fs } from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
+import { COMMIT_HOOK_BEGIN, COMMIT_HOOK_END } from '../src/hook/commits';
 import { projectName } from '../src/hook/io';
 import { listen } from './helpers/mock-ollama';
 
@@ -63,6 +64,14 @@ async function writeTurn(dir: string, startedAt: Date, calls: Array<[string, obj
   const p = path.join(dir, 'transcript.jsonl');
   await fs.writeFile(p, lines.map(l => JSON.stringify(l)).join('\n') + '\n');
   return p;
+}
+
+/** Creates each file (and its folders) on disk, as an edit tool would have. */
+async function writeFiles(...files: string[]): Promise<void> {
+  for (const f of files) {
+    await fs.mkdir(path.dirname(f), { recursive: true });
+    await fs.writeFile(f, 'x\n');
+  }
 }
 
 /** Writes and commits `files` (paths relative to the repo). */
@@ -176,11 +185,13 @@ describe('capture hook entrypoint', () => {
     expect(received.map(c => c.file_path)).toEqual(['greet.ts']);
   });
 
-  test("only files inside the session's project become code captures, not Claude's own memory files elsewhere", async () => {
+  test("a file outside any git repository is not a code capture: Claude's own memory files, a loose folder", async () => {
     const repo = await makeRepo(tmp, 'project-a');
     await fs.mkdir(path.join(repo, 'src'));
     const memory = path.join(tmp, 'home', '.claude', 'projects', '-project-a', 'memory', 'MEMORY.md');
-    const transcript = await writeTranscript(tmp, [path.join(repo, 'greet.ts'), memory, path.join(tmp, 'sibling', 'x.ts')]);
+    const loose = path.join(tmp, 'sibling', 'x.ts');
+    await writeFiles(memory, loose);
+    const transcript = await writeTranscript(tmp, [path.join(repo, 'greet.ts'), memory, loose]);
 
     await runHook(
       { session_id: 'sess-1', transcript_path: transcript, cwd: path.join(repo, 'src'), hook_event_name: 'Stop' },
@@ -188,6 +199,83 @@ describe('capture hook entrypoint', () => {
     );
 
     expect(received.map(c => c.file_path)).toEqual(['greet.ts']);
+  });
+
+  describe('files Claude edited in another git repository', () => {
+    const stop = (transcript: string, repo: string, env: Record<string, string> = {}) =>
+      runHook({ session_id: 'sess-1', transcript_path: transcript, cwd: repo, hook_event_name: 'Stop' }, { KG_URL: url, ...env });
+
+    test("are code captures too, under that repository's name, with a path from its root and its git diff", async () => {
+      const repo = await makeRepo(tmp, 'project-a');
+      const deploy = await makeRepo(tmp, 'deploy-config');
+      await commitFiles(deploy, { 'charts/values.yaml': 'replicas: 1\n' });
+      const values = path.join(deploy, 'charts', 'values.yaml');
+      await fs.writeFile(values, 'replicas: 3\n');
+      const transcript = await writeTranscript(tmp, [path.join(repo, 'greet.ts'), values]);
+
+      await stop(transcript, repo);
+
+      expect(received.map(c => [c.file_path, c.project, c.session_id])).toEqual([
+        ['greet.ts', 'project-a', 'sess-1'],
+        ['charts/values.yaml', 'deploy-config', 'sess-1'],
+      ]);
+      expect(received[1].changed_code).toContain('+replicas: 3');
+    });
+
+    test('are sent when the turn edited nothing in its own project', async () => {
+      const repo = await makeRepo(tmp, 'project-a');
+      const deploy = await makeRepo(tmp, 'deploy-config');
+      const values = path.join(deploy, 'values.yaml');
+      await writeFiles(values);
+      const transcript = await writeTranscript(tmp, [values]);
+
+      await stop(transcript, repo);
+
+      expect(received.map(c => [c.file_path, c.project])).toEqual([['values.yaml', 'deploy-config']]);
+    });
+
+    test('are left out when that repository ignores them', async () => {
+      const repo = await makeRepo(tmp, 'project-a');
+      const deploy = await makeRepo(tmp, 'deploy-config');
+      await commitFiles(deploy, { '.gitignore': 'secrets/\n' });
+      const secret = path.join(deploy, 'secrets', 'token.yaml');
+      await writeFiles(secret);
+      const transcript = await writeTranscript(tmp, [secret]);
+
+      await stop(transcript, repo);
+
+      expect(received).toEqual([]);
+    });
+
+    test("are left out when they are Claude Code's own files, even if its folder is a git repository", async () => {
+      const repo = await makeRepo(tmp, 'project-a');
+      const claudeDir = await makeRepo(path.join(tmp, 'home'), '.claude');
+      const memory = path.join(claudeDir, 'projects', '-project-a', 'memory', 'MEMORY.md');
+      await writeFiles(memory);
+      const transcript = await writeTranscript(tmp, [memory]);
+
+      await stop(transcript, repo, { HOME: path.join(tmp, 'home') });
+      await stop(transcript, repo, { CLAUDE_CONFIG_DIR: claudeDir });
+
+      expect(received).toEqual([]);
+    });
+
+    test("are left out when they are in the vault or the session's scratchpad", async () => {
+      const repo = await makeRepo(tmp, 'project-a');
+      const vault = await makeRepo(tmp, 'vault');
+      const scratch = await makeRepo(tmp, 'scratch');
+      const note = path.join(vault, 'code', 'note.md');
+      const memos = path.join(scratch, 'memos.json');
+      await writeFiles(note, memos);
+      const transcript = await writeTranscript(tmp, [note, memos]);
+
+      await runHook(
+        { session_id: 'sess-1', transcript_path: transcript, cwd: repo, scratchpad_dir: scratch, hook_event_name: 'Stop' },
+        { KG_URL: url, KG_VAULT_PATH: vault },
+      );
+
+      expect(received).toEqual([]);
+    });
   });
 
   test("the project is Claude Code's project directory even after the shell cd's elsewhere", async () => {
@@ -202,6 +290,58 @@ describe('capture hook entrypoint', () => {
     );
 
     expect(received.map(c => [c.file_path, c.project])).toEqual([['greet.ts', 'project-a']]);
+  });
+
+  describe('files committed during the turn', () => {
+    const since = () => new Date(Date.now() - 2000);
+    const stop = (transcript: string, repo: string) =>
+      runHook({ session_id: 'sess-1', transcript_path: transcript, cwd: repo, hook_event_name: 'Stop' }, { KG_URL: url });
+    /** Marks the repository's commits as captured by the post-commit hook, without running it. */
+    const wireCommits = (repo: string) =>
+      fs.writeFile(path.join(repo, '.git', 'hooks', 'post-commit'), `#!/bin/sh\n${COMMIT_HOOK_BEGIN}\n${COMMIT_HOOK_END}\n`, { mode: 0o755 });
+
+    async function turn(repo: string): Promise<string> {
+      const calls = ['done.ts', 'more.ts', 'open.ts'].map((f): [string, object] => ['Write', { file_path: path.join(repo, f), content: `// ${f}` }]);
+      const transcript = await writeTurn(tmp, since(), [...calls, ['Bash', { command: 'git commit' }]]);
+      await commitFiles(repo, { 'done.ts': 'done\n', 'more.ts': 'more\n' });
+      await fs.appendFile(path.join(repo, 'more.ts'), 'since the commit\n');
+      await fs.writeFile(path.join(repo, 'open.ts'), 'open\n');
+      return transcript;
+    }
+
+    test('are left to the post-commit hook where it is wired, unless they changed again since', async () => {
+      const repo = await makeRepo(tmp, 'project-a');
+      await wireCommits(repo);
+      await stop(await turn(repo), repo);
+      expect(received.map(c => c.file_path)).toEqual(['more.ts', 'open.ts']);
+      expect(received[0].changed_code).toContain('+since the commit');
+    });
+
+    test('are captured where it is not', async () => {
+      const repo = await makeRepo(tmp, 'project-a');
+      await stop(await turn(repo), repo);
+      expect(received.map(c => c.file_path)).toEqual(['done.ts', 'more.ts', 'open.ts']);
+    });
+
+    test('are captured when the commit was replayed by a rebase, which the post-commit hook skips', async () => {
+      const repo = await makeRepo(tmp, 'project-a');
+      const env = { cwd: repo, stdio: 'ignore' as const, env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } };
+      execFileSync('git', ['switch', '-q', '-c', 'topic'], env);
+      const old = new Date(Date.now() - 3_600_000).toISOString();
+      await fs.writeFile(path.join(repo, 'moved.ts'), 'moved\n');
+      execFileSync('git', ['add', '-A'], env);
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'moved'], { ...env, env: { ...env.env, GIT_COMMITTER_DATE: old } });
+      execFileSync('git', ['switch', '-q', 'main'], env);
+      await commitFiles(repo, { 'base.ts': 'base\n' });
+      execFileSync('git', ['switch', '-q', 'topic'], env);
+      const transcript = await writeTurn(tmp, since(), [['Write', { file_path: path.join(repo, 'moved.ts'), content: '// moved' }]]);
+      execFileSync('git', ['rebase', '-q', 'main'], env);
+      await wireCommits(repo);
+
+      await stop(transcript, repo);
+
+      expect(received.map(c => c.file_path)).toEqual(['moved.ts']);
+    });
   });
 
   describe('files changed by shell commands', () => {

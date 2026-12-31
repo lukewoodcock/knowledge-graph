@@ -4,8 +4,9 @@
 // reach Claude.
 import { execFile } from 'child_process';
 import { promises as fs } from 'fs';
+import * as os from 'os';
 import * as path from 'path';
-import { WebhookPayload } from './payload';
+import { OtherRepo, WebhookPayload, isInside } from './payload';
 
 export function readStdin(timeoutMs: number): Promise<string> {
   return new Promise(resolve => {
@@ -30,7 +31,7 @@ export function gitDiff(cwd: string, filePath: string, timeoutMs = 1000): Promis
   return new Promise(resolve => {
     execFile(
       'git',
-      ['diff', '--no-color', '--no-ext-diff', 'HEAD', '--', filePath],
+      ['diff', '--no-color', '--no-ext-diff', '--no-textconv', 'HEAD', '--', filePath],
       { cwd, timeout: timeoutMs, maxBuffer: 1024 * 1024 },
       (err, stdout) => resolve(err ? '' : stdout),
     );
@@ -89,18 +90,60 @@ export async function readText(filePath: string, maxBytes = 256 * 1024): Promise
   }
 }
 
+/** The top of the git working tree a directory is in, or null outside one (or when git is slow). */
+export function gitRoot(dir: string, timeoutMs = 1000): Promise<string | null> {
+  return new Promise(resolve => {
+    execFile('git', ['rev-parse', '--show-toplevel'], { cwd: dir, timeout: timeoutMs }, (err, stdout) =>
+      resolve(err || !stdout.trim() ? null : stdout.trim()),
+    );
+  });
+}
+
 /**
  * The root of the project a directory belongs to: the top of its git
  * working tree (a linked worktree's own folder), or the directory itself
  * outside one (or when git is slow).
  */
-export function projectRoot(dir: string, timeoutMs = 1000): Promise<string> {
-  const fallback = path.resolve(dir);
+export async function projectRoot(dir: string, timeoutMs = 1000): Promise<string> {
+  return (await gitRoot(dir, timeoutMs)) ?? path.resolve(dir);
+}
+
+/** True when git says the repository at `root` doesn't ignore the file; false when it does, or when git can't say. */
+function notIgnored(root: string, filePath: string, timeoutMs: number): Promise<boolean> {
   return new Promise(resolve => {
-    execFile('git', ['rev-parse', '--show-toplevel'], { cwd: dir, timeout: timeoutMs }, (err, stdout) =>
-      resolve(err || !stdout.trim() ? fallback : stdout.trim()),
+    // Exit 0: ignored. Exit 1: not ignored. Anything else is an error.
+    execFile('git', ['check-ignore', '-q', '--', filePath], { cwd: root, timeout: timeoutMs }, err =>
+      resolve(err?.code === 1),
     );
   });
+}
+
+/**
+ * Which of the files Claude edited outside the session's project are in a
+ * git repository of their own: a session often changes a related repository
+ * next to its own. Keyed by the path as edited. Left out: files outside any
+ * repository, files their repository ignores, files that are gone, and
+ * anything in Claude Code's own folder (CLAUDE_CONFIG_DIR, or ~/.claude),
+ * whose memory and settings files aren't anyone's code even when that
+ * folder is kept in git.
+ */
+export async function otherRepoFiles(filePaths: string[], timeoutMs = 1000): Promise<Map<string, OtherRepo>> {
+  const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+  const claudeRealDir = await fs.realpath(claudeDir).catch(() => path.resolve(claudeDir));
+  const names = new Map<string, Promise<string>>();
+
+  const found = await Promise.all(
+    [...new Set(filePaths)].map(async (filePath): Promise<[string, OtherRepo] | null> => {
+      // Real paths throughout: git's are, an edit tool's may go through a symlink.
+      const real = await fs.realpath(filePath).catch(() => null);
+      if (!real || isInside(real, claudeRealDir)) return null;
+      const root = await gitRoot(path.dirname(real), timeoutMs);
+      if (!root || !(await notIgnored(root, real, timeoutMs))) return null;
+      if (!names.has(root)) names.set(root, projectName(root, timeoutMs));
+      return [filePath, { root, project: await names.get(root)!, relPath: path.relative(root, real) }];
+    }),
+  );
+  return new Map(found.filter((f): f is [string, OtherRepo] => f !== null));
 }
 
 /**

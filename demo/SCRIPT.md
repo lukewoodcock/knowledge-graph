@@ -263,7 +263,7 @@ goes straight to `get_note` on the injected notes, with no `search_notes`
 call, and gives the same cited answer, plus how it fits notes-api's code.
 Press Ctrl+O to show the hook's added context in the transcript.
 
-Talking point: for and against injection (examples/README.md): recall without
+Talking point: for and against injection (docs/claude-code.md): recall without
 asking, at the price of tokens on every prompt and recall you don't see.
 
 ### 5. The same question, answered by a local model (about 20 s)

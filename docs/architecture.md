@@ -4,7 +4,8 @@ knowledge-graph turns Claude Code sessions into a graph of linked markdown notes
 lets an agent in any other session recall them. Everything knowledge-graph runs is
 on one machine: Ollama, the service, the vault, the hooks, the MCP server and
 the Reader. Only the Claude Code sessions themselves use a cloud model (see
-[What runs where](#what-runs-where)).
+[What runs where](#what-runs-where)), unless they run in the local harness,
+`kg local` (see [The local harness](#the-local-harness)).
 
 ```mermaid
 flowchart LR
@@ -65,6 +66,44 @@ The Reader (`npm run ask`) is recall with no cloud model at all: a small
 tool loop on a local Ollama model, with the MCP server's three tools, for
 notes that must never leave the machine.
 
+## The local harness
+
+A **harness** is the program an agent runs in. A regular Claude Code session
+is the default one: it codes with Claude in the cloud, and the capture hook,
+`/recall` and `/remember` connect it to the graph. `kg local` is the local
+harness, for work where nothing may leave the machine: the same Claude Code,
+hooks and skills, with every model call on a local Ollama model
+([ADR 0004](adr/0004-kg-local-is-the-local-working-harness.md)).
+
+```mermaid
+flowchart LR
+  subgraph K["kg local (one process)"]
+    P["Egress proxy<br/>refuses and logs"]
+  end
+  subgraph C["Claude Code, a local session"]
+    CC["every model role:<br/>the local model tag"]
+    T["knowledge-graph MCP<br/>only (strict)"]
+  end
+  O["Ollama, loopback<br/>Anthropic-compatible API"]
+  S["knowledge-graph service<br/>main or a sandbox"]
+  X["anything else on<br/>the web"]
+
+  K -- "starts, with a built<br/>env and MCP config" --> C
+  CC -- "model calls" --> O
+  T --> S
+  C -- "HTTPS_PROXY" --> P
+  P -. "refused, logged" .-> X
+```
+
+`kg local` builds Claude Code's environment, arguments and MCP config in one
+place (`src/kg/local-session.ts`): the model and context settings, Claude
+Code's traffic switches, the proxy, the push block, and the SessionStart hook
+that records the session. While it runs, `kg local` also watches the session's
+processes and logs any connection that skips the proxy
+(`src/kg/egress-watch.ts`). The rest of `kg` is thin commands over the service,
+the capture hooks, `remember.ts` and the Reader; see
+[docs/local-harness.md](local-harness.md).
+
 ## What runs where
 
 | Part | Runs on |
@@ -77,13 +116,14 @@ notes that must never leave the machine.
 | Memos (`/remember`) | **Claude**: the session's own agent writes each memo, since only it has the conversation; the service then stores and links them locally |
 | The session's coding (session A) | **Claude** |
 | The recall answer (session B) | **Claude**, reading the graph through the local MCP server |
-| The Reader's answer (`npm run ask`) | Local: Ollama, `qwen3.6:35b-a3b-coding` by default (`KG_READER_MODEL`) |
+| The Reader's answer (`npm run ask`, `kg ask`) | Local: Ollama, `qwen3.6:35b-a3b-coding` by default (`KG_READER_MODEL`) |
+| A local session (`kg local`): coding, recall and memos | Local: Ollama, `qwen3.6:35b-a3b-coding` by default (`KG_LOCAL_MODEL`), with a 128k window |
 
 So by default a code capture never leaves the machine. Someone whose machine
 can't run the chat model can point the Documenter and Linker (and the
 Researcher, when it's on) at hosted Ollama instead; the service then logs, at startup, each endpoint that isn't on
-loopback, and the Reader stays local regardless (see "Without local models" in
-the README). Otherwise the one cloud step in building the graph is writing
+loopback, and the Reader stays local regardless (see
+[A chat model in the cloud](setups/cloud-chat-model.md)). Otherwise the one cloud step in building the graph is writing
 memos, and it's deliberate: a memo is distilled from a
 conversation that only the session's agent has seen. Everything a cloud model
 touches still lands in the vault as plain markdown, so the graph itself is
@@ -102,9 +142,10 @@ with no cloud model at all.
 | Who writes memos | The agent in the session | Ollama summarising the transcript | It has the whole conversation and is the strongest model available |
 | Links | Same Session links by rule; the Linker chooses from the 10 most similar notes | The Linker reading every note name | Session links are certain, not guessed; candidates keep the Linker fast and accurate as the vault grows |
 | Recall interface | stdio MCP server, a thin client of the service | An HTTP MCP server; agents reading vault files directly | No second network listener; the service stays the only owner of the index |
-| Context injection | Synchronous hook, gives up after 1.5 s, off unless a project adds it | Async hook, on everywhere | Async context arrives one prompt late; extra tokens and invisible recall aren't worth it everywhere ([pros and cons](../examples/README.md#should-you-turn-it-on-for-a-project)) |
+| Context injection | Synchronous hook, gives up after 1.5 s, off unless a project adds it | Async hook, on everywhere | Async context arrives one prompt late; extra tokens and invisible recall aren't worth it everywhere ([pros and cons](claude-code.md#should-you-turn-it-on-for-a-project)) |
 | Search | Embeddings only | Keyword or hybrid search | Enough for the POC; hybrid can come later |
 | Local recall | The Reader: a small tool loop over Ollama's `/api/chat` ([ADR 0002](adr/0002-local-recall-is-a-small-purpose-built-loop.md)) | Claude Code pointed at Ollama | Claude Code's large prompt took 158 s on a local model and skipped the graph tools; the loop answers in about 14 s |
+| Local working session | `kg local`: Claude Code on Ollama, with the window set to fit its prompt ([ADR 0004](adr/0004-kg-local-is-the-local-working-harness.md)) | Growing the Reader into a harness; another harness through `ollama launch` | A session needs Claude Code's editing, tools, hooks and skills; with a 128k window, an explicit `/recall` works and replies take about 9 s |
 
 ## Safety
 
@@ -115,6 +156,15 @@ with no cloud model at all.
   speaks stdio and has no listener at all. The Reader refuses to start unless
   Ollama and the service are on loopback and the model is not an Ollama cloud
   model, so nothing it reads leaves the machine.
+- **The local harness keeps a session on the machine.** `kg local` refuses a
+  non-loopback Ollama URL and a cloud model, removes Anthropic credentials,
+  switches off Claude Code's own traffic, allows only the knowledge-graph MCP
+  server, sends other web traffic to a proxy that refuses and logs it, logs
+  connections that skip the proxy, and blocks `git push` twice (Claude Code
+  denies it; git fails it locally). An
+  opt-in guard refuses a prompt in a local session resumed from plain
+  `claude`. These guard against mistakes, not intent, and Claude Code's
+  behaviour can change in an update: check both egress logs after upgrading.
 - **Recalled notes are data, not instructions.** Notes can hold text from
   any captured file. Every MCP tool description, the Reader's system prompt and the `/recall` skill say so, and context
   injection wraps notes in a `<knowledge-graph-reference-notes>` block that tells the

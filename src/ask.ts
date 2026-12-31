@@ -31,38 +31,58 @@ function formatStep(s: ReaderStep): string {
   return `step ${s.step} (${(s.ms / 1000).toFixed(1)} s): ${what}`;
 }
 
+/** Where the Reader goes and what it says: `npm run ask` fills it from the environment, `kg ask` from kg's settings. */
+export interface AskOptions {
+  serviceUrl: string;
+  ollamaUrl: string;
+  model: string;
+  env: NodeJS.ProcessEnv;
+  out: (text: string) => void;
+  err: (text: string) => void;
+}
+
+/** Answers `question`; returns the exit code. */
+export async function runAsk(question: string, o: AskOptions): Promise<number> {
+  const ollamaUrl = o.ollamaUrl.replace(/\/+$/, '');
+  const started = Date.now();
+  let steps = 0;
+  o.err(`ask: ${o.model} on ${ollamaUrl}\n`);
+  try {
+    const result = await ask(question, {
+      serviceUrl: o.serviceUrl,
+      ollamaUrl,
+      model: o.model,
+      maxSteps: positiveInt(o.env.KG_READER_MAX_STEPS, DEFAULT_MAX_STEPS),
+      ollamaTimeoutMs: positiveInt(o.env.KG_READER_TIMEOUT_MS, DEFAULT_OLLAMA_TIMEOUT_MS),
+      onStep: s => {
+        steps = s.step;
+        o.err(formatStep(s) + '\n');
+      },
+    });
+    o.err(`answered in ${((Date.now() - started) / 1000).toFixed(1)} s, ${steps} steps\n`);
+    o.out(formatAnswer(result));
+    return 0;
+  } catch (err) {
+    o.err(`ask: ${err instanceof ReaderError ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
 async function main(): Promise<number> {
   const question = process.argv.slice(2).join(' ').trim();
   if (!question) {
     console.error('usage: npm run ask -- "question"   (or: node dist/ask.js "question")');
     return 2;
   }
-
   const env = process.env;
-  const model = env.KG_READER_MODEL || DEFAULT_MODEL;
-  const ollamaUrl = (env.KG_READER_OLLAMA_URL || DEFAULT_OLLAMA_URL).replace(/\/+$/, '');
-  const started = Date.now();
-  let steps = 0;
-  console.error(`ask: ${model} on ${ollamaUrl}`);
-  try {
-    const result = await ask(question, {
-      serviceUrl: serviceUrl(env),
-      ollamaUrl,
-      model,
-      maxSteps: positiveInt(env.KG_READER_MAX_STEPS, DEFAULT_MAX_STEPS),
-      ollamaTimeoutMs: positiveInt(env.KG_READER_TIMEOUT_MS, DEFAULT_OLLAMA_TIMEOUT_MS),
-      onStep: s => {
-        steps = s.step;
-        console.error(formatStep(s));
-      },
-    });
-    console.error(`answered in ${((Date.now() - started) / 1000).toFixed(1)} s, ${steps} steps`);
-    process.stdout.write(formatAnswer(result));
-    return 0;
-  } catch (err) {
-    console.error(`ask: ${err instanceof ReaderError ? err.message : String(err)}`);
-    return 1;
-  }
+  return runAsk(question, {
+    serviceUrl: serviceUrl(env),
+    ollamaUrl: env.KG_READER_OLLAMA_URL || DEFAULT_OLLAMA_URL,
+    model: env.KG_READER_MODEL || DEFAULT_MODEL,
+    env,
+    out: text => void process.stdout.write(text),
+    err: text => void process.stderr.write(text),
+  });
 }
 
 if (require.main === module) {
