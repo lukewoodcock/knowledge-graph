@@ -80,6 +80,25 @@ describe('extractLastTurn (edge cases)', () => {
     expect(t?.prompt).toBe('go');
   });
 
+  test("a compaction in the middle of a turn isn't a turn boundary: the edits before it are kept", () => {
+    // Claude Code writes the summary as a user line; with a small context window it often lands mid-turn.
+    const t = extractLastTurn(
+      jsonl(
+        prompt('add the limiter', { timestamp: '2026-12-07T09:04:33.000Z' }),
+        toolUse('t1', 'Write', { file_path: '/a.ts', content: 'x' }),
+        prompt('This session is being continued from a previous conversation that ran out of context...', {
+          isCompactSummary: true,
+          isVisibleInTranscriptOnly: true,
+          timestamp: '2026-12-07T09:20:03.000Z',
+        }),
+        toolUse('t2', 'Edit', { file_path: '/b.ts', old_string: 'a', new_string: 'b' }),
+      ),
+    );
+    expect(t?.prompt).toBe('add the limiter');
+    expect(t?.startedAt).toBe('2026-12-07T09:04:33.000Z');
+    expect(t?.edits.map(e => e.filePath)).toEqual(['/a.ts', '/b.ts']);
+  });
+
   test('interrupt markers and tool results are not turn boundaries', () => {
     const t = extractLastTurn(
       jsonl(
@@ -108,6 +127,7 @@ describe('promptText', () => {
   test('rejects meta, sidechain, and harness output', () => {
     expect(promptText(prompt('x', { isMeta: true }))).toBeNull();
     expect(promptText(prompt('x', { isSidechain: true }))).toBeNull();
+    expect(promptText(prompt('x', { isCompactSummary: true }))).toBeNull();
     expect(promptText(prompt('<local-command-stdout>Set model</local-command-stdout>'))).toBeNull();
     expect(promptText(prompt('   '))).toBeNull();
     expect(promptText({ type: 'assistant', message: { content: 'x' } })).toBeNull();
@@ -144,6 +164,15 @@ describe('loadHookConfig / skipReason', () => {
 
   test('honours KG_URL', () => {
     expect(loadHookConfig({ KG_URL: 'http://x/y' }).url).toBe('http://x/y');
+  });
+
+  test('KG_CAPTURE_URL wins over the KG_URL in the hook command, and over KG_DISABLE', () => {
+    // A kg local sandbox session sets both; an older hook sees KG_DISABLE=1 and does nothing.
+    const sandbox = 'http://127.0.0.1:5680/webhook/knowledge-graph/trigger';
+    const cfg = loadHookConfig({ KG_URL: 'http://127.0.0.1:5678/webhook/knowledge-graph/trigger', KG_DISABLE: '1', KG_CAPTURE_URL: sandbox });
+    expect(cfg.url).toBe(sandbox);
+    expect(cfg.disabled).toBe(false);
+    expect(skipReason(input, cfg)).toBeNull();
   });
 
   test('skips when disabled, re-entered, or missing a transcript', () => {
@@ -225,6 +254,23 @@ describe('buildPayloads', () => {
     };
     const payloads = buildPayloads(t, { projectDir: '/w', cfg: loadHookConfig({ KG_VAULT_PATH: '/w/vault' }) });
     expect(payloads.map(p => p.file_path)).toEqual(['a.go']);
+  });
+
+  test('a file in another repository takes its path and project from that repository', () => {
+    const t: Turn = {
+      prompt: 'p',
+      edits: [
+        { tool: 'Write', filePath: '/w/a.go', content: 'x' },
+        { tool: 'Write', filePath: '/deploy/charts/values.yaml', content: 'x' },
+        { tool: 'Write', filePath: '/elsewhere/a.go', content: 'x' },
+      ],
+    };
+    const otherRepos = new Map([['/deploy/charts/values.yaml', { root: '/deploy', project: 'deploy', relPath: 'charts/values.yaml' }]]);
+    const payloads = buildPayloads(t, { projectDir: '/w', otherRepos, cfg, project: 'w' });
+    expect(payloads.map(p => [p.file_path, p.project])).toEqual([
+      ['a.go', 'w'],
+      ['charts/values.yaml', 'deploy'],
+    ]);
   });
 
   test('carries the session id and project when known, and leaves them out when not', () => {

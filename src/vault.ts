@@ -92,6 +92,18 @@ export function parseNote(content: string): ParsedNote {
   return { frontmatter, body: content.slice(m[0].length) };
 }
 
+/** A note's tags, from its frontmatter: `tags: [a, b]`, or one `- a` a line as Obsidian writes them. */
+export function noteTags(content: string): string[] {
+  const block = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(content)?.[1].split(/\r?\n/) ?? [];
+  const at = block.findIndex(l => /^tags:/.test(l));
+  if (at < 0) return [];
+  const inline = block[at].slice('tags:'.length).trim();
+  const items: string[] = [];
+  if (inline) items.push(...inline.replace(/^\[|\]$/g, '').split(','));
+  else for (let i = at + 1; /^\s*-\s/.test(block[i] ?? ''); i++) items.push(block[i].replace(/^\s*-\s+/, ''));
+  return items.map(t => unquote(t.trim()).replace(/^#/, '').trim()).filter(Boolean);
+}
+
 /**
  * The frontmatter fields the service sets on a note an agent wrote from a
  * code capture: its type, whatever the model wrote, and the capture's

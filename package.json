@@ -5,6 +5,9 @@
   "private": true,
   "license": "MIT",
   "main": "dist/index.js",
+  "bin": {
+    "kg": "dist/kg/cli.js"
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",

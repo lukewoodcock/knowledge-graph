@@ -79,3 +79,17 @@ _Avoid_: Reader agent, ask agent
 **Context injection**:
 Recall done automatically: relevant notes are added to the agent's context without it asking.
 _Avoid_: Auto-recall, prompt stuffing
+
+## Harnesses
+
+**Harness**:
+The program an agent runs in, which decides where its model calls go and what tools it has. A regular Claude Code session is the default harness; `kg local` is the local one.
+_Avoid_: Client, runner, shell
+
+**Local session**:
+A Claude Code session started by `kg local`: its model calls go to a local Ollama model and nothing else leaves the machine. Resume it with `kg local --resume`, never plain `claude`.
+_Avoid_: Offline session, Ollama session, private session
+
+**Sandbox**:
+A separate vault with its own service, for notes that mustn't mix with the main vault (`kg service start <name>`).
+_Avoid_: Scratch vault, test vault, second graph

@@ -38,8 +38,12 @@ interface ContentBlock {
 interface TranscriptLine {
   type?: string;
   timestamp?: string;
+  /** The session's folder at the time. */
+  cwd?: string;
   isMeta?: boolean;
   isSidechain?: boolean;
+  /** The summary Claude Code writes, as a user line, when it compacts the conversation. */
+  isCompactSummary?: boolean;
   message?: { content?: string | ContentBlock[] };
 }
 
@@ -78,7 +82,8 @@ function renderCommand(text: string): string {
 
 /** Returns the prompt text if this line is a real user prompt, else null. */
 export function promptText(line: TranscriptLine): string | null {
-  if (line.type !== 'user' || line.isMeta || line.isSidechain) return null;
+  // A compaction can land in the middle of a turn; its summary isn't something the user asked.
+  if (line.type !== 'user' || line.isMeta || line.isSidechain || line.isCompactSummary) return null;
   const c = line.message?.content;
 
   let text: string;
@@ -172,6 +177,27 @@ export function extractLastTurn(jsonl: string): Turn | null {
         if (edit) edits.push({ ...edit, id: b.id });
       }
     }
+  }
+  return null;
+}
+
+/** Every turn of a transcript, in order: each runs from one real prompt to the next. */
+export function extractTurns(jsonl: string): Turn[] {
+  const lines = jsonl.split('\n');
+  const starts = lines.flatMap((raw, i) => {
+    const line = parseLine(raw);
+    return line && promptText(line) !== null ? [i] : [];
+  });
+  return starts
+    .map((start, k) => extractLastTurn(lines.slice(start, starts[k + 1]).join('\n')))
+    .filter((t): t is Turn => t !== null);
+}
+
+/** The folder a transcript's session started in, or null when it doesn't say. */
+export function sessionFolder(jsonl: string): string | null {
+  for (const raw of jsonl.split('\n')) {
+    const cwd = parseLine(raw)?.cwd;
+    if (cwd) return cwd;
   }
   return null;
 }
